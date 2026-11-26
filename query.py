@@ -9,13 +9,14 @@ import uuid
 from contextlib import asynccontextmanager
 
 import litellm
-from fastapi import BackgroundTasks, FastAPI, Response, status
+from fastapi import BackgroundTasks, FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from ragas.dataset_schema import SingleTurnSample
 from ragas.llms import llm_factory
 from ragas.metrics import Faithfulness
 
 from embedder import Embedder
-from generation import Generation
+from generation import Generation, GenerationError
 from queryLogFormatter import QueryLogFormatter
 from questioncache import QuestionCache
 from vectorstore import VectorStore
@@ -66,6 +67,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.exception_handler(GenerationError)
+async def handle_generation_error(request: Request, err: GenerationError):
+    return JSONResponse(
+        status_code=err.http_status,
+        content={"error": err.error_message, "request_id": err.request_id},
+    )
+
+
 @app.post("/query", status_code=200)
 def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -> dict:
     result = {}
@@ -110,13 +119,10 @@ def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -
     query_time = time.perf_counter() - query_start_time
     prompt = build_prompt(q, top_data)
     generate_start_time = time.perf_counter()
-    result = app.state.generation.generate(prompt, request_id=str(request_id))
-    generate_time = time.perf_counter() - generate_start_time
-    if result is None:
-        app.state.logger.error(
-            "No response from LLM model.",
-            extra={"context": {"request_id": str(request_id)}},
-        )
+    try:
+        result = app.state.generation.generate(prompt, request_id=str(request_id))
+    finally:
+        generate_time = time.perf_counter() - generate_start_time
         app.state.logger.info(
             "LATENCY TIMES",
             extra={
@@ -128,25 +134,12 @@ def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -
                 }
             },
         )
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"answer": "Error: No response from LLM model.", "sources": []}
     sources = {}
     for data_id in top_data:
         sources[data_id] = top_data[data_id]["score"]
     app.state.logger.info(
         "SOURCES",
         extra={"context": {"request_id": str(request_id), "sources": sources}},
-    )
-    app.state.logger.info(
-        "LATENCY TIMES",
-        extra={
-            "context": {
-                "request_id": str(request_id),
-                "embed_time": embed_time,
-                "query_time": query_time,
-                "generate_time": generate_time,
-            }
-        },
     )
     result = {"answer": result, "sources": list(top_data.keys())}
 

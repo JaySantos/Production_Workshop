@@ -12,6 +12,14 @@ PER_ATTEMPT_TIMEOUT = 20
 BASE_DELAY = 1
 
 
+class GenerationError(Exception):
+    def __init__(self, http_status: int, message: str, request_id: str):
+        super().__init__(message)
+        self.http_status = http_status
+        self.error_message = message
+        self.request_id = request_id
+
+
 class Generation:
     """Take the query + context and submits it to the LLM model."""
 
@@ -92,7 +100,7 @@ class Generation:
                         "context": {
                             "request_id": str(request_id),
                             "type": type(e).__name__,
-                            "message": str(e),
+                            "response_message": str(e),
                         }
                     },
                 )
@@ -116,12 +124,12 @@ class Generation:
                             "context": {
                                 "request_id": str(request_id),
                                 "type": type(e).__name__,
-                                "message": str(e),
+                                "response_message": str(e),
                                 "status_code": e.response.status_code,
                             }
                         },
                     )
-                    return None
+                    raise GenerationError(500, "Server error", str(request_id))
             except requests.exceptions.RequestException as e:
                 last_error = e
                 self.logger.error(
@@ -130,14 +138,14 @@ class Generation:
                         "context": {
                             "request_id": str(request_id),
                             "type": type(e).__name__,
-                            "message": str(e),
+                            "response_message": str(e),
                             "status_code": last_error.response.status_code
                             if last_error.response is not None
                             else None,
                         }
                     },
                 )
-                return None
+                raise GenerationError(500, "Server error", str(request_id))
 
             try:
                 json_result = result.json()
@@ -148,12 +156,14 @@ class Generation:
                         "context": {
                             "request_id": str(request_id),
                             "type": type(e).__name__,
-                            "message": str(e),
+                            "response_message": str(e),
                             "status_code": result.status_code,
                         }
                     },
                 )
-                return None
+                raise GenerationError(
+                    502, "Error decoding JSON response", str(request_id)
+                )
             try:
                 self.logger.info(
                     f"QUERY COMPLETED --- STATUS CODE {result.status_code}",
@@ -187,7 +197,9 @@ class Generation:
                     f"Error accessing expected keys in JSON response: {e}",
                     extra={"context": {"request_id": str(request_id)}},
                 )
-                return None
+                raise GenerationError(
+                    502, "KeyError / malformed reply", str(request_id)
+                )
 
             return response_message
 
@@ -206,6 +218,14 @@ class Generation:
                     if last_error.response is not None
                     else None
                 )
+            self.logger.error(
+                log_msg,
+                extra={"context": context},
+            )
+            if isinstance(last_error, requests.exceptions.Timeout):
+                raise GenerationError(504, "Timeout", str(request_id))
+            else:
+                raise GenerationError(503, "Retries exhausted", str(request_id))
         else:
             log_msg = f"Call failed after {MAX_ATTEMPTS} attempts"
             context["type"] = type(last_error).__name__
@@ -216,8 +236,11 @@ class Generation:
                 if last_error.response is not None
                 else None
             )
-        self.logger.error(
-            log_msg,
-            extra={"context": context},
-        )
-        return None
+            self.logger.error(
+                log_msg,
+                extra={"context": context},
+            )
+            if isinstance(last_error, requests.exceptions.Timeout):
+                raise GenerationError(504, "Timeout", str(request_id))
+            else:
+                raise GenerationError(503, "Retries exhausted", str(request_id))

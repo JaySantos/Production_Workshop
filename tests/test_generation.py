@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 
-from generation import MAX_ATTEMPTS, Generation
+from generation import MAX_ATTEMPTS, Generation, GenerationError
 
 
 @pytest.fixture
@@ -45,10 +45,11 @@ def test_generate_gives_up_after_max_attempts_on_429():
     with (
         patch("generation.requests.post", return_value=fake_response) as mock_post,
         patch("generation.time.sleep") as mock_sleep,
+        pytest.raises(GenerationError) as err,
     ):
         result = Generation(logger).generate("some prompt")
 
-    assert result is None
+    assert err.value.http_status == 503
     assert mock_sleep.call_count == MAX_ATTEMPTS - 1
     assert mock_post.call_count == MAX_ATTEMPTS
 
@@ -113,9 +114,10 @@ def test_generate_400_do_not_retry():
     with (
         patch("generation.requests.post", return_value=fake_response) as mock_post,
         patch("generation.time.sleep") as mock_sleep,
+        pytest.raises(GenerationError) as err,
     ):
         result = Generation(logger).generate("some prompt")
 
-    assert result is None
+    assert err.value.http_status == 500
     assert mock_sleep.call_count == 0
     assert mock_post.call_count == 1
