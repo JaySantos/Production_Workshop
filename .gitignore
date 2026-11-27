@@ -9,3 +9,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 playground.py
+
+# local test config
+conftest.py
