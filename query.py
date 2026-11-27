@@ -1,8 +1,6 @@
 """Defines the query called by the user."""
 
-import json
 import logging
-import os
 import random
 import time
 import uuid
@@ -14,7 +12,9 @@ from fastapi.responses import JSONResponse
 from ragas.dataset_schema import SingleTurnSample
 from ragas.llms import llm_factory
 from ragas.metrics import Faithfulness
+from starlette.concurrency import run_in_threadpool
 
+from config import Settings
 from embedder import Embedder
 from generation import Generation, GenerationError
 from queryLogFormatter import QueryLogFormatter
@@ -41,6 +41,7 @@ def build_prompt(question: str, chunks: list[dict]) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("Loading vector store and embedder...")
+    settings = Settings()
     app.state.vectorstore = VectorStore()
     app.state.embedder = Embedder()
     app.state.questioncache = QuestionCache()
@@ -51,17 +52,16 @@ async def lifespan(app: FastAPI):
     handler = logging.StreamHandler()
     app.state.logger.addHandler(handler)
     handler.setFormatter(QueryLogFormatter())
-    app.state.generation = Generation(app.state.logger)
+    app.state.generation = Generation(app.state.logger, settings)
     app.state.evaluator = llm_factory(
-        "groq/" + os.environ.get("GROQ_MODEL"),
+        "groq/" + settings.groq_model,
         provider="litellm",
         client=litellm.completion,
     )
     app.state.scorer = Faithfulness(llm=app.state.evaluator)
-    with open("game_slugs.json", "r") as f:
-        app.state.slugs = json.load(f)
     yield
     app.state.questioncache.save()
+    await app.state.generation.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -75,15 +75,22 @@ async def handle_generation_error(request: Request, err: GenerationError):
     )
 
 
+@app.get("/health", status_code=200)
+async def health_check():
+    return {"status": "ok"}
+
+
 @app.post("/query", status_code=200)
-def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -> dict:
+async def send_prompt(
+    q: str, response: Response, background_tasks: BackgroundTasks
+) -> dict:
     result = {}
     request_id = uuid.uuid4()
     app.state.logger.info(
         "QUERY STARTED", extra={"context": {"request_id": str(request_id), "query": q}}
     )
     embed_start_time = time.perf_counter()
-    embedded_query = app.state.embedder.embed([q])
+    embedded_query = await run_in_threadpool(app.state.embedder.embed, [q])
     embed_time = time.perf_counter() - embed_start_time
     cached_response = app.state.questioncache.query(embedded_query[0], 0.8)
     if cached_response:
@@ -120,7 +127,7 @@ def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -
     prompt = build_prompt(q, top_data)
     generate_start_time = time.perf_counter()
     try:
-        result = app.state.generation.generate(prompt, request_id=str(request_id))
+        result = await app.state.generation.generate(prompt, request_id=str(request_id))
     finally:
         generate_time = time.perf_counter() - generate_start_time
         app.state.logger.info(
@@ -147,11 +154,6 @@ def send_prompt(q: str, response: Response, background_tasks: BackgroundTasks) -
         background_tasks.add_task(
             validate_and_cache, q, result, top_data, embedded_query
         )
-
-    for i, s in enumerate(result["sources"]):
-        id = s.split(":")[0]
-        result["sources"][i] = app.state.slugs.get(id, s)
-
     return result
 
 

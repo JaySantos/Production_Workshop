@@ -48,7 +48,7 @@
 #     assert "<question>what is X?</question>" in result
 #     assert "X is a thing" in result
 
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -60,13 +60,13 @@ client = TestClient(app)
 def test_read_main():
     fake_store = Mock()
     fake_store.query.return_value = {
-        "docs/faq.md::0": {"text": "yes, REST APIs are supported"}
+        "docs/faq.md::0": {"text": "yes, REST APIs are supported", "score": "0.9"}
     }
 
     fake_embedder = Mock()
     fake_embedder.embed.return_value = [[0.1, 0.2, 0.3]]
 
-    fake_generation = Mock()
+    fake_generation = AsyncMock()
     fake_generation.generate.return_value = "Yes, REST APIs are supported."
 
     with (
@@ -81,3 +81,9 @@ def test_read_main():
         "answer": "Yes, REST APIs are supported.",
         "sources": ["docs/faq.md::0"],
     }
+
+
+def test_health_check():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}

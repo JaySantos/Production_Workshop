@@ -1,10 +1,11 @@
 """Take the query + context and submits it to the LLM model."""
 
-import os
+import asyncio
+import json
 import random
 import time
 
-import requests
+import httpx
 
 MAX_ATTEMPTS = 4
 MAX_TIME = 60
@@ -23,33 +24,27 @@ class GenerationError(Exception):
 class Generation:
     """Take the query + context and submits it to the LLM model."""
 
-    def __init__(self, logger):
+    def __init__(self, logger, settings):
         self.logger = logger
-        if os.environ.get("GENERATION_BACKEND") == "nvidia":
-            self.model = os.environ.get("NVIDIA_MODEL")
-            self.base_url = os.environ.get("NVIDIA_URL")
-            self.key = os.environ.get("NVIDIA_API_KEY")
-        elif os.environ.get("GENERATION_BACKEND") == "groq":
-            self.model = os.environ.get("GROQ_MODEL")
-            self.base_url = os.environ.get("GROQ_URL")
-            self.key = os.environ.get("GROQ_API_KEY")
-        else:
-            raise ValueError(
-                "Invalid GENERATION_BACKEND provided. Please set the GENERATION_BACKEND environment variable to either 'nvidia' or 'groq'."  # noqa: E501
-            )
+        if settings.generation_backend == "nvidia":
+            self.model = settings.nvidia_model
+            self.base_url = settings.nvidia_url
+            self.key = settings.nvidia_api_key.get_secret_value()
+        elif settings.generation_backend == "groq":
+            self.model = settings.groq_model
+            self.base_url = settings.groq_url
+            self.key = settings.groq_api_key.get_secret_value()
 
-        if self.base_url is None:
-            raise ValueError("Invalid base_url provided.")
+        self.client = httpx.AsyncClient()
+        self.client.headers = {
+            "Authorization": f"Bearer {self.key}"  # noqa: E501
+        }
+        self.client.base_url = self.base_url
 
-        if self.model is None:
-            raise ValueError("Invalid model provided.")
+    async def aclose(self):
+        await self.client.aclose()
 
-        if self.key is None:
-            raise ValueError(
-                "API key not found. Please set the GROQ_API_KEY or NVIDIA_API_KEY environment variable."  # noqa: E501
-            )
-
-    def generate(
+    async def generate(
         self,
         prompt: str,
         request_id: str = None,
@@ -73,11 +68,8 @@ class Generation:
             if remaining <= 0:
                 break
             try:
-                result = requests.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.key}"  # noqa: E501
-                    },
+                result = await self.client.post(
+                    "/chat/completions",
                     json={
                         "model": self.model,
                         "messages": [{"role": "user", "content": prompt}],
@@ -85,14 +77,14 @@ class Generation:
                     timeout=min(PER_ATTEMPT_TIMEOUT, remaining),
                 )
                 result.raise_for_status()
-            except requests.exceptions.ConnectionError as e:
+            except httpx.ConnectError as e:
                 last_error = e
                 if attempt < MAX_ATTEMPTS - 1:
-                    time.sleep(backoff + random.uniform(0, backoff))
+                    await asyncio.sleep(backoff + random.uniform(0, backoff))
                 backoff *= 2
                 attempt += 1
                 continue
-            except requests.exceptions.Timeout as e:
+            except httpx.TimeoutException as e:
                 last_error = e
                 self.logger.error(
                     "Request to LLM model timed out.",
@@ -105,15 +97,15 @@ class Generation:
                     },
                 )
                 if attempt < MAX_ATTEMPTS - 1:
-                    time.sleep(backoff + random.uniform(0, backoff))
+                    await asyncio.sleep(backoff + random.uniform(0, backoff))
                 backoff *= 2
                 attempt += 1
                 continue
-            except requests.exceptions.HTTPError as e:
+            except httpx.HTTPStatusError as e:
                 last_error = e
                 if e.response.status_code == 429 or e.response.status_code >= 500:
                     if attempt < MAX_ATTEMPTS - 1:
-                        time.sleep(backoff + random.uniform(0, backoff))
+                        await asyncio.sleep(backoff + random.uniform(0, backoff))
                     backoff *= 2
                     attempt += 1
                     continue
@@ -130,7 +122,7 @@ class Generation:
                         },
                     )
                     raise GenerationError(500, "Server error", str(request_id))
-            except requests.exceptions.RequestException as e:
+            except httpx.RequestError as e:
                 last_error = e
                 self.logger.error(
                     f"Error occurred while sending request: {e}",
@@ -140,7 +132,7 @@ class Generation:
                             "type": type(e).__name__,
                             "response_message": str(e),
                             "status_code": last_error.response.status_code
-                            if last_error.response is not None
+                            if isinstance(last_error, httpx.HTTPStatusError)
                             else None,
                         }
                     },
@@ -149,7 +141,7 @@ class Generation:
 
             try:
                 json_result = result.json()
-            except requests.exceptions.JSONDecodeError as e:
+            except json.JSONDecodeError as e:
                 self.logger.error(
                     f"Error decoding JSON response: {e}",
                     extra={
@@ -212,17 +204,17 @@ class Generation:
             context["attempts"] = attempt
             if last_error is not None:
                 context["type"] = type(last_error).__name__
-                context["message"] = str(last_error)
+                context["response_message"] = str(last_error)
                 context["status_code"] = (
                     last_error.response.status_code
-                    if last_error.response is not None
+                    if isinstance(last_error, httpx.HTTPStatusError)
                     else None
                 )
             self.logger.error(
                 log_msg,
                 extra={"context": context},
             )
-            if isinstance(last_error, requests.exceptions.Timeout):
+            if isinstance(last_error, httpx.TimeoutException):
                 raise GenerationError(504, "Timeout", str(request_id))
             else:
                 raise GenerationError(503, "Retries exhausted", str(request_id))
@@ -230,17 +222,17 @@ class Generation:
             log_msg = f"Call failed after {MAX_ATTEMPTS} attempts"
             context["type"] = type(last_error).__name__
             context["reason"] = "attempts_exhausted"
-            context["message"] = str(last_error)
+            context["response_message"] = str(last_error)
             context["status_code"] = (
                 last_error.response.status_code
-                if last_error.response is not None
+                if isinstance(last_error, httpx.HTTPStatusError)
                 else None
             )
             self.logger.error(
                 log_msg,
                 extra={"context": context},
             )
-            if isinstance(last_error, requests.exceptions.Timeout):
+            if isinstance(last_error, httpx.TimeoutException):
                 raise GenerationError(504, "Timeout", str(request_id))
             else:
                 raise GenerationError(503, "Retries exhausted", str(request_id))
