@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     nvidia_api_key: SecretStr | None = None
     nvidia_model: str = "nvidia/nemotron-3-super-120b-a12b"
     nvidia_url: str = "https://integrate.api.nvidia.com/v1"
+    cache_path: str = "./questioncache.json"
 
     model_config = SettingsConfigDict(hide_input_in_errors=True)
 

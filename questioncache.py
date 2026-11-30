@@ -10,9 +10,10 @@ from vectorstore import VectorStore
 class QuestionCache:
     """Create the JSON file containing the embedding of the questions cached."""
 
-    def __init__(self):
+    def __init__(self, path: str):
         """Init function."""
         self.data = {}
+        self.path = path
 
     def add(
         self, question: str, response: str, vector: list[float], refs: list[str]
@@ -52,11 +53,11 @@ class QuestionCache:
                 }
         return cached_question
 
-    def save(self, path: str = "questioncache.json") -> None:
+    def save(self) -> None:
         """Save the question cache JSON file to disk to be reused."""
         file_data = json.dumps(self.data, indent=4)
-        fileoperations.save(file_data, path)
+        fileoperations.save(file_data, self.path)
 
-    def load(self, path: str = "questioncache.json") -> None:
+    def load(self) -> None:
         """Load the question cache JSON filefrom disk."""
-        self.data = fileoperations.load(path)
+        self.data = fileoperations.load(self.path)
