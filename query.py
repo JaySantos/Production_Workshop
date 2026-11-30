@@ -44,7 +44,7 @@ async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.vectorstore = VectorStore()
     app.state.embedder = Embedder()
-    app.state.questioncache = QuestionCache()
+    app.state.questioncache = QuestionCache(settings.cache_path)
     app.state.vectorstore.load()
     app.state.questioncache.load()
     app.state.logger = logging.getLogger("queryLogger")
@@ -152,15 +152,17 @@ async def send_prompt(
 
     if random.random() < RAGAS_SAMPLE_RATE:
         background_tasks.add_task(
-            validate_and_cache, q, result, top_data, embedded_query
+            validate_and_cache, q, result, top_data, embedded_query, request_id
         )
     return result
 
 
-async def validate_and_cache(q: str, result, top_data: dict, embedded_query):
+async def validate_and_cache(
+    q: str, result, top_data: dict, embedded_query, request_id
+):
     app.state.logger.info(
         "VALIDATING ANSWER BEFORE CACHING",
-        extra={"context": {"query": q}},
+        extra={"context": {"query": q, "request_id": str(request_id)}},
     )
     context_strings = []
     for data_id in top_data:
@@ -168,10 +170,23 @@ async def validate_and_cache(q: str, result, top_data: dict, embedded_query):
     sample = SingleTurnSample(
         user_input=q, response=result["answer"], retrieved_contexts=context_strings
     )
-    score = await app.state.scorer.single_turn_ascore(sample)
+    try:
+        score = await app.state.scorer.single_turn_ascore(sample)
+    except Exception as e:
+        app.state.logger.warning(
+            f"Evaluations failed {str(e)}",
+            extra={
+                "context": {
+                    "request_id": str(request_id),
+                    "type": type(e).__name__,
+                    "reason": "evaluation_failed",
+                }
+            },
+        )
+        return
     app.state.logger.info(
         "VALIDATION COMPLETE",
-        extra={"context": {"query": q, "score": score}},
+        extra={"context": {"query": q, "score": score, "request_id": str(request_id)}},
     )
     if score >= FAITHFULNESS_FLOOR:
         app.state.questioncache.add(
@@ -180,5 +195,7 @@ async def validate_and_cache(q: str, result, top_data: dict, embedded_query):
         app.state.questioncache.save()
         app.state.logger.info(
             "QUERY SAVED",
-            extra={"context": {"query": q, "score": score}},
+            extra={
+                "context": {"query": q, "score": score, "request_id": str(request_id)}
+            },
         )
